@@ -13,6 +13,10 @@ MQS.originalSelection = nil
 MQS.matchingQuests = {}
 MQS.groupAccepted = {}
 MQS.groupShared = {}
+MQS.currentlySharingQuest = nil
+MQS.waitingForShareResponse = false
+MQS.waitingForCombatEnd = false
+MQS.shareTimeoutTimer = nil
 MQS.lastSharedZone = nil
 MQS.peerQuests = {}
 MQS.peerVersions = {}
@@ -217,7 +221,17 @@ local function RestoreSelectedQuest(saved)
     end
 end
 
+local function IsPlayerInCombat()
+    if InCombatLockdown and InCombatLockdown() then return true end
+    if UnitAffectingCombat and SafeCall(UnitAffectingCombat, "player") == true then return true end
+    return false
+end
+
 local function PushQuestToGroup(index, questID)
+    if IsPlayerInCombat() then
+        return false
+    end
+    
     if not questID and index and C_QuestLog and C_QuestLog.GetInfo then
         local info = C_QuestLog.GetInfo(index)
         if info and info.questID and info.questID > 0 then
@@ -241,21 +255,20 @@ local function PushQuestToGroup(index, questID)
         pcall(SelectQuestLogEntry, logIndex)
     end
     
-    -- 2. Call Blizzard's modern QuestMapFrame helper if present
+    -- 2. Call Blizzard's modern QuestMapFrame helper or QuestLogPushQuest (never both)
     if questID and type(questID) == "number" and questID > 0 and QuestMapQuestOptions_ShareQuest then
         pcall(QuestMapQuestOptions_ShareQuest, questID)
+        return true
+    elseif QuestLogPushQuest then
+        if C_QuestLog and logIndex and type(logIndex) == "number" and logIndex > 0 then
+            pcall(QuestLogPushQuest, logIndex)
+        else
+            pcall(QuestLogPushQuest)
+        end
+        return true
     end
     
-    -- 3. Call QuestLogPushQuest with logIndex (modern FrameXML pattern) or fallback
-    if QuestLogPushQuest then
-        if logIndex and type(logIndex) == "number" and logIndex > 0 then
-            pcall(QuestLogPushQuest, logIndex)
-        end
-        if questID and type(questID) == "number" and questID > 0 and questID ~= logIndex then
-            pcall(QuestLogPushQuest, questID)
-        end
-        pcall(QuestLogPushQuest)
-    end
+    return false
 end
 
 local function SendAddonMsg(prefix, msg, target)
@@ -629,8 +642,156 @@ end
 -- -------------------------------------------------------------
 local ProcessQueue
 
+local function BuildSystemPattern(template)
+    if not template or IsSecret(template) or type(template) ~= "string" or template == "" then
+        return nil
+    end
+    local escaped = template:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    escaped = escaped:gsub("%%%%s", "(.+)")
+    return "^" .. escaped .. "$"
+end
+
+local function AdvanceSharingQueueSoon()
+    if not MQS.currentlySharingQuest or not MQS.waitingForShareResponse then
+        return
+    end
+    
+    local finishedQuest = MQS.currentlySharingQuest
+    MQS.waitingForShareResponse = false
+    if MQS.shareTimeoutTimer then
+        MQS.shareTimeoutTimer:Cancel()
+        MQS.shareTimeoutTimer = nil
+    end
+    
+    C_Timer.After(0.4, function()
+        if MQS.currentlySharingQuest == finishedQuest then
+            MQS:ProceedSharingQueue()
+        end
+    end)
+end
+
+local function HandleQuestShareFeedback(msg)
+    if not MQS.currentlySharingQuest or not MQS.waitingForShareResponse then
+        return
+    end
+    if not msg or IsSecret(msg) or type(msg) ~= "string" or msg == "" then
+        return
+    end
+    
+    -- Never treat "Sharing quest with <player>..." as a player response
+    local pushSuccessPat = BuildSystemPattern(ERR_QUEST_PUSH_SUCCESS_S)
+    if pushSuccessPat then
+        local ok, matched = pcall(string.match, msg, pushSuccessPat)
+        if ok and matched then
+            return
+        end
+    end
+    local okLower, lowerMsg = pcall(string.lower, msg)
+    if okLower and type(lowerMsg) == "string" and string.find(lowerMsg, "sharing quest with", 1, true) then
+        return
+    end
+    
+    local acceptedTemplates = {
+        ERR_QUEST_PUSH_ACCEPTED_S,
+        ERR_QUEST_PUSH_ONQUEST_S,
+        ERR_QUEST_PUSH_ALREADY_DONE_S,
+        ERR_QUEST_PUSH_ALREADY_DONE_TO_S,
+    }
+    local otherTemplates = {
+        ERR_QUEST_PUSH_DECLINED_S,
+        ERR_QUEST_PUSH_LOG_FULL_S,
+        ERR_QUEST_PUSH_TOO_FAR_S,
+        ERR_QUEST_PUSH_BUSY_S,
+        ERR_QUEST_PUSH_INVALID_S,
+        ERR_QUEST_PUSH_INVALID_TO_S,
+        ERR_QUEST_PUSH_NOT_IN_PARTY_S,
+        ERR_QUEST_PUSH_NOT_ALLOWED_S,
+        ERR_QUEST_PUSH_DIFFERENT_SERVER_DAILY_S,
+        ERR_QUEST_PUSH_CROSS_FACTION_RESTRICTED_S,
+    }
+    
+    local matched = false
+    local isAcceptedOrOwned = false
+    local matchedName = nil
+    
+    for _, template in ipairs(acceptedTemplates) do
+        local pattern = BuildSystemPattern(template)
+        if pattern then
+            local ok, name = pcall(string.match, msg, pattern)
+            if ok and name and not IsSecret(name) and type(name) == "string" then
+                matched = true
+                isAcceptedOrOwned = true
+                matchedName = name
+                break
+            end
+        end
+    end
+    
+    if not matched then
+        for _, template in ipairs(otherTemplates) do
+            local pattern = BuildSystemPattern(template)
+            if pattern then
+                local ok, name = pcall(string.match, msg, pattern)
+                if ok and name and not IsSecret(name) and type(name) == "string" then
+                    matched = true
+                    matchedName = name
+                    break
+                end
+            end
+        end
+    end
+    
+    if not matched and okLower and type(lowerMsg) == "string" then
+        local acceptedSubstrings = {
+            "accepted your quest",
+            "already on that quest",
+            "completed that quest",
+            "already completed",
+        }
+        for _, sub in ipairs(acceptedSubstrings) do
+            if string.find(lowerMsg, sub, 1, true) then
+                matched = true
+                isAcceptedOrOwned = true
+                break
+            end
+        end
+        if not matched then
+            local otherSubstrings = {
+                "declined your quest",
+                "not eligible",
+                "cannot accept",
+                "unable to",
+                "quest log is full",
+                "too far away",
+                "is busy",
+            }
+            for _, sub in ipairs(otherSubstrings) do
+                if string.find(lowerMsg, sub, 1, true) then
+                    matched = true
+                    break
+                end
+            end
+        end
+    end
+    
+    if matched then
+        if isAcceptedOrOwned and matchedName then
+            local cleanName = matchedName:gsub("'s$", ""):gsub("'$", ""):gsub("^%s*(.-)%s*$", "%1")
+            local shortName = GetShortName(cleanName)
+            if shortName and shortName ~= "" then
+                if not MQS.groupAccepted[MQS.currentlySharingQuest] then
+                    MQS.groupAccepted[MQS.currentlySharingQuest] = {}
+                end
+                MQS.groupAccepted[MQS.currentlySharingQuest][shortName] = true
+            end
+        end
+        AdvanceSharingQueueSoon()
+    end
+end
+
 function MQS:ProceedSharingQueue()
     MQS.currentlySharingQuest = nil
+    MQS.waitingForShareResponse = false
     if MQS.shareTimeoutTimer then
         MQS.shareTimeoutTimer:Cancel()
         MQS.shareTimeoutTimer = nil
@@ -641,6 +802,13 @@ end
 ProcessQueue = function()
     if #MQS.queue == 0 then
         MQS.isProcessingQueue = false
+        MQS.currentlySharingQuest = nil
+        MQS.waitingForShareResponse = false
+        MQS.waitingForCombatEnd = false
+        if MQS.shareTimeoutTimer then
+            MQS.shareTimeoutTimer:Cancel()
+            MQS.shareTimeoutTimer = nil
+        end
         if MQS.originalSelection then
             RestoreSelectedQuest(MQS.originalSelection)
             MQS.originalSelection = nil
@@ -654,6 +822,13 @@ ProcessQueue = function()
     if not IsAnyGroupMemberNearby() then
         MQS.isProcessingQueue = false
         MQS.queue = {}
+        MQS.currentlySharingQuest = nil
+        MQS.waitingForShareResponse = false
+        MQS.waitingForCombatEnd = false
+        if MQS.shareTimeoutTimer then
+            MQS.shareTimeoutTimer:Cancel()
+            MQS.shareTimeoutTimer = nil
+        end
         if MQS.originalSelection then
             RestoreSelectedQuest(MQS.originalSelection)
             MQS.originalSelection = nil
@@ -662,9 +837,32 @@ ProcessQueue = function()
         return
     end
     
+    if IsPlayerInCombat() then
+        MQS.isProcessingQueue = false
+        MQS.currentlySharingQuest = nil
+        MQS.waitingForShareResponse = false
+        if MQS.shareTimeoutTimer then
+            MQS.shareTimeoutTimer:Cancel()
+            MQS.shareTimeoutTimer = nil
+        end
+        if not MQS.waitingForCombatEnd then
+            MQS.waitingForCombatEnd = true
+            if not MyQuestLogSettings.silentShare then
+                print(string.format("|cFFFFD100[MyQuestLog]|r In combat — paused sharing (%d quest(s) queued). Will resume automatically after combat.", #MQS.queue))
+            end
+        end
+        return
+    end
+    
     local quest = table.remove(MQS.queue, 1)
     MQS.isProcessingQueue = true
     MQS.currentlySharingQuest = quest.title
+    MQS.waitingForShareResponse = true
+    
+    if MQS.shareTimeoutTimer then
+        MQS.shareTimeoutTimer:Cancel()
+        MQS.shareTimeoutTimer = nil
+    end
     
     if not MyQuestLogSettings.silentShare then
         print(string.format("|cFF00FF00[MyQuestLog]|r Sharing: |cFFFFD100%s|r (%d remaining)", quest.title, #MQS.queue))
@@ -673,9 +871,10 @@ ProcessQueue = function()
     PushQuestToGroup(quest.index, quest.questID)
     MQS.groupShared[quest.title] = true
     
-    -- 1.0 second delay between quest shares so the WoW server accepts and dispatches each one cleanly without throttling
-    C_Timer.After(1.0, function()
-        if MQS.currentlySharingQuest == quest.title then
+    -- Wait at least 5.0 seconds for a player response before moving on
+    MQS.shareTimeoutTimer = C_Timer.NewTimer(5.0, function()
+        if MQS.currentlySharingQuest == quest.title and MQS.waitingForShareResponse then
+            MQS.waitingForShareResponse = false
             MQS:ProceedSharingQueue()
         end
     end)
@@ -852,6 +1051,54 @@ StaticPopupDialogs["MQS_CONFIRM_MQS_REQ"] = {
     preferredIndex = 3,
 }
 
+-- -------------------------------------------------------------
+-- Quick Abandon Quest Helpers
+-- -------------------------------------------------------------
+local function CanAbandonQuestSafe(questID)
+    if questID and type(questID) == "number" and questID > 0 and C_QuestLog and C_QuestLog.CanAbandonQuest then
+        return SafeCall(C_QuestLog.CanAbandonQuest, questID) ~= false
+    end
+    return true
+end
+
+local function AbandonQuestByIDOrIndex(questID, logIndex, questTitle)
+    local resolvedIndex = logIndex
+    if questID and type(questID) == "number" and questID > 0 and C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+        local fetched = C_QuestLog.GetLogIndexForQuestID(questID)
+        if fetched and fetched > 0 then
+            resolvedIndex = fetched
+        end
+    end
+    
+    if C_QuestLog and C_QuestLog.SetSelectedQuest and C_QuestLog.SetAbandonQuest and C_QuestLog.AbandonQuest and questID and type(questID) == "number" and questID > 0 then
+        pcall(C_QuestLog.SetSelectedQuest, questID)
+        pcall(C_QuestLog.SetAbandonQuest)
+        pcall(C_QuestLog.AbandonQuest)
+    elseif SelectQuestLogEntry and SetAbandonQuest and AbandonQuest and resolvedIndex and type(resolvedIndex) == "number" and resolvedIndex > 0 then
+        pcall(SelectQuestLogEntry, resolvedIndex)
+        pcall(SetAbandonQuest)
+        pcall(AbandonQuest)
+    end
+    
+    local displayTitle = (questTitle and not IsSecret(questTitle) and type(questTitle) == "string" and questTitle ~= "") and questTitle or "Quest"
+    print("|cFFFF5555[MyQuestLog]|r Abandoned quest: |cFFFFD100" .. displayTitle .. "|r")
+end
+
+StaticPopupDialogs["MQS_CONFIRM_ABANDON_QUEST"] = {
+    text = "|cFFFF5555[MyQuestLog]|r Abandon Quest?\n\n|cFFFFD100%s|r",
+    button1 = "Abandon",
+    button2 = "Cancel",
+    OnAccept = function(self, data)
+        if data then
+            AbandonQuestByIDOrIndex(data.questID, data.logIndex, data.title)
+        end
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
 -- =============================================================
 -- Native Blizzard QuestLog & WorldMapFrame Enhancements
 -- =============================================================
@@ -866,6 +1113,8 @@ local EnsureQuestMapUI = nil
 local UpdateQuestMapHeaderShareButtons = nil
 local questMapHeaderShareButtons = setmetatable({}, { __mode = "k" })
 local classicHeaderShareButtons = setmetatable({}, { __mode = "k" })
+local questMapAbandonButtons = setmetatable({}, { __mode = "k" })
+local classicAbandonButtons = setmetatable({}, { __mode = "k" })
 local questMapHeaderHooksInstalled = false
 
 local function UpdateBottomButtons()
@@ -1101,6 +1350,59 @@ local function GetOrCreateZoneHeaderShareButton(headerFrame, buttonMap, width, h
     btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     
     buttonMap[headerFrame] = btn
+    return btn
+end
+
+local function GetOrCreateQuestAbandonButton(parentFrame, buttonMap, size)
+    if buttonMap[parentFrame] then
+        return buttonMap[parentFrame]
+    end
+    
+    local btn = CreateFrame("Button", nil, parentFrame)
+    btn:SetSize(size, size)
+    btn:EnableMouse(true)
+    btn:RegisterForClicks("LeftButtonUp")
+    btn:SetFrameLevel((parentFrame:GetFrameLevel() or 10) + 6)
+    
+    local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    txt:SetPoint("CENTER", 0, 0)
+    txt:SetText("X")
+    txt:SetTextColor(0.88, 0.22, 0.22, 0.95)
+    btn._mqsLabel = txt
+    
+    btn:SetScript("OnEnter", function(self)
+        if self._mqsLabel then
+            self._mqsLabel:SetTextColor(1, 0.38, 0.38, 1)
+        end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine("Quick Abandon Quest", 1, 0.3, 0.3)
+        GameTooltip:AddLine(self._mqsQuestTitle or "Quest", 1, 0.82, 0)
+        GameTooltip:AddLine("Click: Abandon quest (with confirmation)", 1, 1, 1)
+        GameTooltip:AddLine("Shift + Click: Instant abandon (no prompt)", 0.6, 1, 0.6)
+        GameTooltip:Show()
+    end)
+    btn:SetScript("OnLeave", function(self)
+        if self._mqsLabel then
+            self._mqsLabel:SetTextColor(0.88, 0.22, 0.22, 0.95)
+        end
+        GameTooltip:Hide()
+    end)
+    btn:SetScript("OnClick", function(self)
+        local qID, qIdx, qTitle = self._mqsQuestID, self._mqsLogIndex, self._mqsQuestTitle
+        if not qID and not qIdx then return end
+        
+        if IsShiftKeyDown and IsShiftKeyDown() then
+            AbandonQuestByIDOrIndex(qID, qIdx, qTitle)
+        else
+            StaticPopup_Show("MQS_CONFIRM_ABANDON_QUEST", qTitle or "this quest", nil, {
+                questID = qID,
+                logIndex = qIdx,
+                title = qTitle,
+            })
+        end
+    end)
+    
+    buttonMap[parentFrame] = btn
     return btn
 end
 
@@ -1414,6 +1716,91 @@ UpdateQuestMapHeaderShareButtons = function()
             btn:Hide()
         end
     end
+    
+    local activeQuestFrames = {}
+    local seenQuestIDs = {}
+    
+    local function AttachAbandonToQuestFrame(frame)
+        if not frame or not frame:IsShown() or activeQuestFrames[frame] then return end
+        
+        local questID = frame.questID
+        local logIndex = frame.questLogIndex
+        if (type(questID) ~= "number" or questID <= 0) and type(logIndex) == "number" and logIndex > 0 then
+            local _, isHeader, fetchedID = GetQuestInfo(logIndex)
+            if not isHeader and type(fetchedID) == "number" and fetchedID > 0 then
+                questID = fetchedID
+            end
+        end
+        if type(questID) ~= "number" or questID <= 0 then return end
+        if seenQuestIDs[questID] then return end
+        
+        if (type(logIndex) ~= "number" or logIndex <= 0) and C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+            local fetchedIdx = C_QuestLog.GetLogIndexForQuestID(questID)
+            if type(fetchedIdx) == "number" and fetchedIdx > 0 then
+                logIndex = fetchedIdx
+            end
+        end
+        
+        local title, isHeader = nil, false
+        if type(logIndex) == "number" and logIndex > 0 then
+            title, isHeader = GetQuestInfo(logIndex)
+        end
+        if isHeader then return end
+        if not CanAbandonQuestSafe(questID) then return end
+        
+        if not title or IsSecret(title) or type(title) ~= "string" or title == "" then
+            if C_QuestLog and C_QuestLog.GetTitleForQuestID then
+                local fetchedTitle = C_QuestLog.GetTitleForQuestID(questID)
+                if fetchedTitle and not IsSecret(fetchedTitle) and type(fetchedTitle) == "string" and fetchedTitle ~= "" then
+                    title = fetchedTitle
+                end
+            end
+        end
+        if IsSecret(title) or type(title) ~= "string" or title == "" then
+            title = "Quest"
+        end
+        
+        seenQuestIDs[questID] = true
+        activeQuestFrames[frame] = true
+        local xBtn = GetOrCreateQuestAbandonButton(frame, questMapAbandonButtons, 16)
+        xBtn._mqsQuestID = questID
+        xBtn._mqsLogIndex = logIndex
+        xBtn._mqsQuestTitle = title
+        xBtn:SetFrameLevel((frame:GetFrameLevel() or 10) + 6)
+        
+        xBtn:ClearAllPoints()
+        local h = frame:GetHeight() or 0
+        if h == 0 or h >= 30 then
+            xBtn:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -24)
+        else
+            if frame.Checkbox and frame.Checkbox:IsShown() then
+                xBtn:SetPoint("RIGHT", frame.Checkbox, "LEFT", -4, 0)
+            else
+                xBtn:SetPoint("RIGHT", frame, "RIGHT", -24, 0)
+            end
+        end
+        xBtn:Show()
+    end
+    
+    if QuestScrollFrame.titleFramePool and QuestScrollFrame.titleFramePool.EnumerateActive then
+        for qFrame in QuestScrollFrame.titleFramePool:EnumerateActive() do
+            AttachAbandonToQuestFrame(qFrame)
+        end
+    else
+        for _, container in ipairs(containers) do
+            for _, child in ipairs({ container:GetChildren() }) do
+                if not activeQuestFrames[child] and child.Checkbox ~= nil and type(child.questID) == "number" and child.questID > 0 then
+                    AttachAbandonToQuestFrame(child)
+                end
+            end
+        end
+    end
+    
+    for qFrame, xBtn in pairs(questMapAbandonButtons) do
+        if not activeQuestFrames[qFrame] then
+            xBtn:Hide()
+        end
+    end
 end
 
 EnsureQuestMapUI = function()
@@ -1477,41 +1864,64 @@ local function EnhanceQuestLogTitles()
                 sBtn:SetPoint("RIGHT", btn, "RIGHT", -6, 0)
                 sBtn:SetFrameLevel((btn:GetFrameLevel() or 5) + 5)
                 sBtn:Show()
+                if classicAbandonButtons[btn] then
+                    classicAbandonButtons[btn]:Hide()
+                end
             else
                 if classicHeaderShareButtons[btn] then
                     classicHeaderShareButtons[btn]:Hide()
                 end
-                if MyQuestLogSettings.showLevels ~= false and title and not isHeader and not IsSecret(title) then
-                    local tag = GetQuestTag(questIndex)
-                    local tagStr = (tag ~= "") and ("[" .. level .. tag .. "] ") or ("[" .. level .. "] ")
-                    local color = GetQuestDifficultyColor(level)
-                    
-                    local isMatch = true
-                    if filter and filter ~= "" then
-                        local lowerTitle = string.lower(title)
-                        isMatch = string.find(lowerTitle, filter, 1, true) ~= nil or tostring(level) == filter
+                if title and not isHeader and not IsSecret(title) then
+                    local _, _, qID = GetQuestInfo(questIndex)
+                    if CanAbandonQuestSafe(qID) then
+                        local xBtn = GetOrCreateQuestAbandonButton(btn, classicAbandonButtons, 14)
+                        xBtn._mqsQuestID = qID
+                        xBtn._mqsLogIndex = questIndex
+                        xBtn._mqsQuestTitle = title
+                        xBtn:ClearAllPoints()
+                        xBtn:SetPoint("RIGHT", btn, "RIGHT", -6, 0)
+                        xBtn:SetFrameLevel((btn:GetFrameLevel() or 5) + 6)
+                        xBtn:Show()
+                    elseif classicAbandonButtons[btn] then
+                        classicAbandonButtons[btn]:Hide()
                     end
-                    
-                    local displayTitle = tagStr .. title
-                    if isComplete then
-                        displayTitle = displayTitle .. " (Complete)"
-                    end
-                    
-                    btn:SetText(displayTitle)
-                    
-                    local fontString = btn:GetFontString()
-                    if fontString then
-                        if isMatch then
-                            fontString:SetTextColor(color.r, color.g, color.b)
-                        else
-                            fontString:SetTextColor(0.4, 0.4, 0.4)
+                    if MyQuestLogSettings.showLevels ~= false then
+                        local tag = GetQuestTag(questIndex)
+                        local tagStr = (tag ~= "") and ("[" .. level .. tag .. "] ") or ("[" .. level .. "] ")
+                        local color = GetQuestDifficultyColor(level)
+                        
+                        local isMatch = true
+                        if filter and filter ~= "" then
+                            local lowerTitle = string.lower(title)
+                            isMatch = string.find(lowerTitle, filter, 1, true) ~= nil or tostring(level) == filter
+                        end
+                        
+                        local displayTitle = tagStr .. title
+                        if isComplete then
+                            displayTitle = displayTitle .. " (Complete)"
+                        end
+                        
+                        btn:SetText(displayTitle)
+                        
+                        local fontString = btn:GetFontString()
+                        if fontString then
+                            if isMatch then
+                                fontString:SetTextColor(color.r, color.g, color.b)
+                            else
+                                fontString:SetTextColor(0.4, 0.4, 0.4)
+                            end
                         end
                     end
+                elseif classicAbandonButtons[btn] then
+                    classicAbandonButtons[btn]:Hide()
                 end
             end
         else
             if classicHeaderShareButtons[btn] then
                 classicHeaderShareButtons[btn]:Hide()
+            end
+            if classicAbandonButtons[btn] then
+                classicAbandonButtons[btn]:Hide()
             end
         end
     end
@@ -1745,8 +2155,10 @@ eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 eventFrame:RegisterEvent("QUEST_LOG_UPDATE")
 eventFrame:RegisterEvent("CHAT_MSG_SYSTEM")
+eventFrame:RegisterEvent("UI_INFO_MESSAGE")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
 eventFrame:RegisterEvent("QUEST_ACCEPTED")
+eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
 local function InitAddon()
     if not MyQuestLogSettings then
@@ -1836,10 +2248,31 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
             MQS.groupShared = {}
             MQS.peerQuests = {}
             MQS.peerVersions = {}
+            MQS.queue = {}
+            MQS.isProcessingQueue = false
+            MQS.currentlySharingQuest = nil
+            MQS.waitingForShareResponse = false
+            MQS.waitingForCombatEnd = false
+            if MQS.shareTimeoutTimer then
+                MQS.shareTimeoutTimer:Cancel()
+                MQS.shareTimeoutTimer = nil
+            end
         else
             MQS:CleanGroupAcceptedCache()
         end
         UpdateBottomButtons()
+        
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if MQS.waitingForCombatEnd then
+            MQS.waitingForCombatEnd = false
+            if #MQS.queue > 0 and IsInGroup() and not MQS.isProcessingQueue then
+                C_Timer.After(0.5, function()
+                    if not IsPlayerInCombat() and #MQS.queue > 0 and IsInGroup() and not MQS.isProcessingQueue then
+                        ProcessQueue()
+                    end
+                end)
+            end
+        end
         
     elseif event == "QUEST_LOG_UPDATE" then
         UpdateBottomButtons()
@@ -1921,6 +2354,11 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
                 MQS.groupAccepted[MQS.currentlySharingQuest][shortName] = true
             end
         end
+        
+        HandleQuestShareFeedback(msg)
+        
+    elseif event == "UI_INFO_MESSAGE" then
+        HandleQuestShareFeedback(arg2)
         
     elseif event == "QUEST_ACCEPTED" then
         local questIndex, questID = arg1, arg2
