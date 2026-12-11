@@ -5,7 +5,7 @@
 ## Title: MyQuestLog
 ## Notes: Enhances the default Quest Log in WoW Forever with window unlocking, zone/dungeon quest sharing, per-zone share buttons, and Questie sync.
 ## Author: Antigravity
-## Version: 2.0.1
+## Version: 2.0.2
 ## SavedVariables: MyQuestLogSettings
 ## X-Curse-Project-ID: 1617113
 

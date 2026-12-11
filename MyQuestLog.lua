@@ -17,13 +17,19 @@ MQS.currentlySharingQuest = nil
 MQS.waitingForShareResponse = false
 MQS.waitingForCombatEnd = false
 MQS.shareTimeoutTimer = nil
+MQS.shareDispatchTimer = nil
+MQS.activeShareRecipients = nil
+MQS.receivedAnyFeedback = false
+MQS.shareRecipientTimerReset = false
 MQS.lastSharedZone = nil
 MQS.peerQuests = {}
 MQS.peerVersions = {}
 MQS.currentFilter = nil
+MQS.readyToTurnInFilter = false
 
 local defaultSettings = {
     autoShare = true,
+    autoShareOnAccept = false,
     smartShare = true,
     silentShare = false,
     showLevels = true,
@@ -651,6 +657,17 @@ local function BuildSystemPattern(template)
     return "^" .. escaped .. "$"
 end
 
+local function CancelShareTimers()
+    if MQS.shareTimeoutTimer then
+        MQS.shareTimeoutTimer:Cancel()
+        MQS.shareTimeoutTimer = nil
+    end
+    if MQS.shareDispatchTimer then
+        MQS.shareDispatchTimer:Cancel()
+        MQS.shareDispatchTimer = nil
+    end
+end
+
 local function AdvanceSharingQueueSoon()
     if not MQS.currentlySharingQuest or not MQS.waitingForShareResponse then
         return
@@ -658,12 +675,12 @@ local function AdvanceSharingQueueSoon()
     
     local finishedQuest = MQS.currentlySharingQuest
     MQS.waitingForShareResponse = false
-    if MQS.shareTimeoutTimer then
-        MQS.shareTimeoutTimer:Cancel()
-        MQS.shareTimeoutTimer = nil
-    end
+    MQS.activeShareRecipients = nil
+    MQS.receivedAnyFeedback = false
+    MQS.shareRecipientTimerReset = false
+    CancelShareTimers()
     
-    C_Timer.After(0.4, function()
+    C_Timer.After(0.5, function()
         if MQS.currentlySharingQuest == finishedQuest then
             MQS:ProceedSharingQueue()
         end
@@ -678,27 +695,131 @@ local function HandleQuestShareFeedback(msg)
         return
     end
     
-    -- Never treat "Sharing quest with <player>..." as a player response
+    local okLower, lowerMsg = pcall(string.lower, msg)
+    
+    -- 1. Live popup sent to a party member ("Sharing quest with <Name>...")
+    local recipientName = nil
     local pushSuccessPat = BuildSystemPattern(ERR_QUEST_PUSH_SUCCESS_S)
     if pushSuccessPat then
-        local ok, matched = pcall(string.match, msg, pushSuccessPat)
-        if ok and matched then
-            return
+        local ok, matchedName = pcall(string.match, msg, pushSuccessPat)
+        if ok and matchedName and not IsSecret(matchedName) and type(matchedName) == "string" then
+            recipientName = matchedName
         end
     end
-    local okLower, lowerMsg = pcall(string.lower, msg)
-    if okLower and type(lowerMsg) == "string" and string.find(lowerMsg, "sharing quest with", 1, true) then
+    if not recipientName and okLower and type(lowerMsg) == "string" then
+        local okSub, subName = pcall(string.match, lowerMsg, "^sharing quest with%s+(.+)$")
+        if okSub and subName and subName ~= "" then
+            recipientName = subName
+        end
+    end
+    
+    if recipientName then
+        local cleanName = recipientName:gsub("%.+$", ""):gsub("^%s*(.-)%s*$", "%1")
+        local shortName = GetShortName(cleanName)
+        MQS.activeShareRecipients = MQS.activeShareRecipients or {}
+        if shortName and shortName ~= "" then
+            MQS.activeShareRecipients[string.lower(shortName)] = true
+        else
+            MQS.activeShareRecipients["__unknown__"] = true
+        end
+        
+        if MQS.shareDispatchTimer then
+            MQS.shareDispatchTimer:Cancel()
+            MQS.shareDispatchTimer = nil
+        end
+        
+        if not MQS.shareRecipientTimerReset then
+            MQS.shareRecipientTimerReset = true
+            if MQS.shareTimeoutTimer then
+                MQS.shareTimeoutTimer:Cancel()
+            end
+            local activeQuestTitle = MQS.currentlySharingQuest
+            MQS.shareTimeoutTimer = C_Timer.NewTimer(5.0, function()
+                if MQS.currentlySharingQuest == activeQuestTitle and MQS.waitingForShareResponse then
+                    MQS.waitingForShareResponse = false
+                    MQS.activeShareRecipients = nil
+                    MQS.receivedAnyFeedback = false
+                    MQS.shareRecipientTimerReset = false
+                    MQS:ProceedSharingQueue()
+                end
+            end)
+        end
         return
     end
     
-    local acceptedTemplates = {
-        ERR_QUEST_PUSH_ACCEPTED_S,
+    -- 2. Accept or Decline responses from a recipient with a live popup
+    local isAcceptOrDecline = false
+    local isAccepted = false
+    local responderName = nil
+    
+    local acceptPat = BuildSystemPattern(ERR_QUEST_PUSH_ACCEPTED_S)
+    if acceptPat then
+        local ok, name = pcall(string.match, msg, acceptPat)
+        if ok and name and not IsSecret(name) and type(name) == "string" then
+            isAcceptOrDecline = true
+            isAccepted = true
+            responderName = name
+        end
+    end
+    if not isAcceptOrDecline then
+        local declinePat = BuildSystemPattern(ERR_QUEST_PUSH_DECLINED_S)
+        if declinePat then
+            local ok, name = pcall(string.match, msg, declinePat)
+            if ok and name and not IsSecret(name) and type(name) == "string" then
+                isAcceptOrDecline = true
+                responderName = name
+            end
+        end
+    end
+    if not isAcceptOrDecline and okLower and type(lowerMsg) == "string" then
+        if string.find(lowerMsg, "accepted your quest", 1, true) then
+            isAcceptOrDecline = true
+            isAccepted = true
+        elseif string.find(lowerMsg, "declined your quest", 1, true) then
+            isAcceptOrDecline = true
+        end
+    end
+    
+    if isAcceptOrDecline then
+        MQS.receivedAnyFeedback = true
+        local shortName = nil
+        if responderName then
+            local cleanName = responderName:gsub("'s$", ""):gsub("'$", ""):gsub("^%s*(.-)%s*$", "%1")
+            shortName = GetShortName(cleanName)
+        end
+        if isAccepted and shortName and shortName ~= "" then
+            if not MQS.groupAccepted[MQS.currentlySharingQuest] then
+                MQS.groupAccepted[MQS.currentlySharingQuest] = {}
+            end
+            MQS.groupAccepted[MQS.currentlySharingQuest][shortName] = true
+        end
+        if MQS.activeShareRecipients then
+            if shortName and shortName ~= "" then
+                local lowerKey = string.lower(shortName)
+                if MQS.activeShareRecipients[lowerKey] then
+                    MQS.activeShareRecipients[lowerKey] = nil
+                elseif MQS.activeShareRecipients["__unknown__"] then
+                    MQS.activeShareRecipients["__unknown__"] = nil
+                end
+            elseif MQS.activeShareRecipients["__unknown__"] then
+                MQS.activeShareRecipients["__unknown__"] = nil
+            end
+            if next(MQS.activeShareRecipients) == nil then
+                AdvanceSharingQueueSoon()
+            end
+        else
+            AdvanceSharingQueueSoon()
+        end
+        return
+    end
+    
+    -- 3. Immediate non-popup rejections (already on quest, already done, too far, log full, etc.)
+    local ownedTemplates = {
         ERR_QUEST_PUSH_ONQUEST_S,
         ERR_QUEST_PUSH_ALREADY_DONE_S,
         ERR_QUEST_PUSH_ALREADY_DONE_TO_S,
     }
-    local otherTemplates = {
-        ERR_QUEST_PUSH_DECLINED_S,
+    local rejectTemplates = {
         ERR_QUEST_PUSH_LOG_FULL_S,
         ERR_QUEST_PUSH_TOO_FAR_S,
         ERR_QUEST_PUSH_BUSY_S,
@@ -710,54 +831,52 @@ local function HandleQuestShareFeedback(msg)
         ERR_QUEST_PUSH_CROSS_FACTION_RESTRICTED_S,
     }
     
-    local matched = false
-    local isAcceptedOrOwned = false
-    local matchedName = nil
+    local matchedImmediate = false
+    local isOwned = false
+    local immediateName = nil
     
-    for _, template in ipairs(acceptedTemplates) do
+    for _, template in ipairs(ownedTemplates) do
         local pattern = BuildSystemPattern(template)
         if pattern then
             local ok, name = pcall(string.match, msg, pattern)
             if ok and name and not IsSecret(name) and type(name) == "string" then
-                matched = true
-                isAcceptedOrOwned = true
-                matchedName = name
+                matchedImmediate = true
+                isOwned = true
+                immediateName = name
                 break
             end
         end
     end
     
-    if not matched then
-        for _, template in ipairs(otherTemplates) do
+    if not matchedImmediate then
+        for _, template in ipairs(rejectTemplates) do
             local pattern = BuildSystemPattern(template)
             if pattern then
                 local ok, name = pcall(string.match, msg, pattern)
                 if ok and name and not IsSecret(name) and type(name) == "string" then
-                    matched = true
-                    matchedName = name
+                    matchedImmediate = true
+                    immediateName = name
                     break
                 end
             end
         end
     end
     
-    if not matched and okLower and type(lowerMsg) == "string" then
-        local acceptedSubstrings = {
-            "accepted your quest",
+    if not matchedImmediate and okLower and type(lowerMsg) == "string" then
+        local ownedSubstrings = {
             "already on that quest",
             "completed that quest",
             "already completed",
         }
-        for _, sub in ipairs(acceptedSubstrings) do
+        for _, sub in ipairs(ownedSubstrings) do
             if string.find(lowerMsg, sub, 1, true) then
-                matched = true
-                isAcceptedOrOwned = true
+                matchedImmediate = true
+                isOwned = true
                 break
             end
         end
-        if not matched then
-            local otherSubstrings = {
-                "declined your quest",
+        if not matchedImmediate then
+            local rejectSubstrings = {
                 "not eligible",
                 "cannot accept",
                 "unable to",
@@ -765,18 +884,19 @@ local function HandleQuestShareFeedback(msg)
                 "too far away",
                 "is busy",
             }
-            for _, sub in ipairs(otherSubstrings) do
+            for _, sub in ipairs(rejectSubstrings) do
                 if string.find(lowerMsg, sub, 1, true) then
-                    matched = true
+                    matchedImmediate = true
                     break
                 end
             end
         end
     end
     
-    if matched then
-        if isAcceptedOrOwned and matchedName then
-            local cleanName = matchedName:gsub("'s$", ""):gsub("'$", ""):gsub("^%s*(.-)%s*$", "%1")
+    if matchedImmediate then
+        MQS.receivedAnyFeedback = true
+        if isOwned and immediateName then
+            local cleanName = immediateName:gsub("'s$", ""):gsub("'$", ""):gsub("^%s*(.-)%s*$", "%1")
             local shortName = GetShortName(cleanName)
             if shortName and shortName ~= "" then
                 if not MQS.groupAccepted[MQS.currentlySharingQuest] then
@@ -785,17 +905,17 @@ local function HandleQuestShareFeedback(msg)
                 MQS.groupAccepted[MQS.currentlySharingQuest][shortName] = true
             end
         end
-        AdvanceSharingQueueSoon()
+        -- Do not advance immediately; let shareDispatchTimer (1.2s) check if anyone else got a popup
     end
 end
 
 function MQS:ProceedSharingQueue()
     MQS.currentlySharingQuest = nil
     MQS.waitingForShareResponse = false
-    if MQS.shareTimeoutTimer then
-        MQS.shareTimeoutTimer:Cancel()
-        MQS.shareTimeoutTimer = nil
-    end
+    MQS.activeShareRecipients = nil
+    MQS.receivedAnyFeedback = false
+    MQS.shareRecipientTimerReset = false
+    CancelShareTimers()
     ProcessQueue()
 end
 
@@ -805,10 +925,10 @@ ProcessQueue = function()
         MQS.currentlySharingQuest = nil
         MQS.waitingForShareResponse = false
         MQS.waitingForCombatEnd = false
-        if MQS.shareTimeoutTimer then
-            MQS.shareTimeoutTimer:Cancel()
-            MQS.shareTimeoutTimer = nil
-        end
+        MQS.activeShareRecipients = nil
+        MQS.receivedAnyFeedback = false
+        MQS.shareRecipientTimerReset = false
+        CancelShareTimers()
         if MQS.originalSelection then
             RestoreSelectedQuest(MQS.originalSelection)
             MQS.originalSelection = nil
@@ -825,10 +945,10 @@ ProcessQueue = function()
         MQS.currentlySharingQuest = nil
         MQS.waitingForShareResponse = false
         MQS.waitingForCombatEnd = false
-        if MQS.shareTimeoutTimer then
-            MQS.shareTimeoutTimer:Cancel()
-            MQS.shareTimeoutTimer = nil
-        end
+        MQS.activeShareRecipients = nil
+        MQS.receivedAnyFeedback = false
+        MQS.shareRecipientTimerReset = false
+        CancelShareTimers()
         if MQS.originalSelection then
             RestoreSelectedQuest(MQS.originalSelection)
             MQS.originalSelection = nil
@@ -841,10 +961,10 @@ ProcessQueue = function()
         MQS.isProcessingQueue = false
         MQS.currentlySharingQuest = nil
         MQS.waitingForShareResponse = false
-        if MQS.shareTimeoutTimer then
-            MQS.shareTimeoutTimer:Cancel()
-            MQS.shareTimeoutTimer = nil
-        end
+        MQS.activeShareRecipients = nil
+        MQS.receivedAnyFeedback = false
+        MQS.shareRecipientTimerReset = false
+        CancelShareTimers()
         if not MQS.waitingForCombatEnd then
             MQS.waitingForCombatEnd = true
             if not MyQuestLogSettings.silentShare then
@@ -858,11 +978,10 @@ ProcessQueue = function()
     MQS.isProcessingQueue = true
     MQS.currentlySharingQuest = quest.title
     MQS.waitingForShareResponse = true
-    
-    if MQS.shareTimeoutTimer then
-        MQS.shareTimeoutTimer:Cancel()
-        MQS.shareTimeoutTimer = nil
-    end
+    MQS.activeShareRecipients = {}
+    MQS.receivedAnyFeedback = false
+    MQS.shareRecipientTimerReset = false
+    CancelShareTimers()
     
     if not MyQuestLogSettings.silentShare then
         print(string.format("|cFF00FF00[MyQuestLog]|r Sharing: |cFFFFD100%s|r (%d remaining)", quest.title, #MQS.queue))
@@ -871,10 +990,23 @@ ProcessQueue = function()
     PushQuestToGroup(quest.index, quest.questID)
     MQS.groupShared[quest.title] = true
     
-    -- Wait at least 5.0 seconds for a player response before moving on
+    -- After 1.2s, if everyone immediately rejected (no live popups sent), move on cleanly
+    MQS.shareDispatchTimer = C_Timer.NewTimer(1.2, function()
+        MQS.shareDispatchTimer = nil
+        if MQS.currentlySharingQuest == quest.title and MQS.waitingForShareResponse then
+            if MQS.activeShareRecipients and next(MQS.activeShareRecipients) == nil and MQS.receivedAnyFeedback then
+                AdvanceSharingQueueSoon()
+            end
+        end
+    end)
+    
+    -- Safety timeout (5.0s) so AFK or unresponsive players never stall the queue
     MQS.shareTimeoutTimer = C_Timer.NewTimer(5.0, function()
         if MQS.currentlySharingQuest == quest.title and MQS.waitingForShareResponse then
             MQS.waitingForShareResponse = false
+            MQS.activeShareRecipients = nil
+            MQS.receivedAnyFeedback = false
+            MQS.shareRecipientTimerReset = false
             MQS:ProceedSharingQueue()
         end
     end)
@@ -1106,6 +1238,7 @@ local shareZoneBtn = nil
 local shareAllBtn = nil
 local reqQuestieBtn = nil
 local cbAutoShare = nil
+local cbReadyFilter = nil
 local searchBox = nil
 local expandAllBtn = nil
 local collapseAllBtn = nil
@@ -1116,6 +1249,49 @@ local classicHeaderShareButtons = setmetatable({}, { __mode = "k" })
 local questMapAbandonButtons = setmetatable({}, { __mode = "k" })
 local classicAbandonButtons = setmetatable({}, { __mode = "k" })
 local questMapHeaderHooksInstalled = false
+
+local function IsQuestReadyToTurnIn(questID, logIndex)
+    if questID and type(questID) == "number" and questID > 0 and C_QuestLog then
+        if C_QuestLog.IsFailed and SafeCall(C_QuestLog.IsFailed, questID) == true then
+            return false
+        end
+        if C_QuestLog.IsComplete and SafeCall(C_QuestLog.IsComplete, questID) == true then
+            return true
+        end
+    end
+    if type(logIndex) == "number" and logIndex > 0 then
+        local _, isHeader, _, _, isComplete = GetQuestInfo(logIndex)
+        return (not isHeader) and (isComplete == true)
+    end
+    return false
+end
+
+local function GetReadyToTurnInData()
+    local readyCount = 0
+    local readyQuestIDs = {}
+    local readyHeaders = {}
+    local numEntries = GetNumEntries()
+    local currentHeaderLower = ""
+    
+    for i = 1, numEntries do
+        local title, isHeader, questID = GetQuestInfo(i)
+        if title and not IsSecret(title) and type(title) == "string" then
+            if isHeader then
+                currentHeaderLower = title:gsub("^%s*(.-)%s*$", "%1"):lower()
+            elseif type(questID) == "number" and questID > 0 then
+                if IsQuestReadyToTurnIn(questID, i) then
+                    readyCount = readyCount + 1
+                    readyQuestIDs[questID] = true
+                    if currentHeaderLower ~= "" then
+                        readyHeaders[currentHeaderLower] = true
+                    end
+                end
+            end
+        end
+    end
+    
+    return readyCount, readyQuestIDs, readyHeaders
+end
 
 local function UpdateBottomButtons()
     if EnsureQuestMapUI then
@@ -1133,6 +1309,8 @@ local function UpdateBottomButtons()
     local zoneType = isDungeon and "Dungeon" or "Zone"
     local btnText = string.format("Share %s (%d)", zoneType, count)
     
+    local readyCount = GetReadyToTurnInData()
+    
     if shareZoneBtn then
         shareZoneBtn:SetText(btnText)
     end
@@ -1141,6 +1319,24 @@ local function UpdateBottomButtons()
     end
     if MQS.qmCbAuto and MyQuestLogSettings then
         MQS.qmCbAuto:SetChecked(MyQuestLogSettings.autoShare)
+    end
+    if MQS.qmCbAutoAccept and MyQuestLogSettings then
+        MQS.qmCbAutoAccept:SetChecked(MyQuestLogSettings.autoShareOnAccept == true)
+    end
+    if MQS.qmCbReady then
+        MQS.qmCbReady:SetChecked(MQS.readyToTurnInFilter == true)
+    end
+    if MQS.qmCbReadyText then
+        if MQS.readyToTurnInFilter then
+            MQS.qmCbReadyText:SetText(string.format("|cFF00FF00Ready to Turn In (%d)|r", readyCount))
+        elseif readyCount > 0 then
+            MQS.qmCbReadyText:SetText(string.format("|cFFFFD100Ready to Turn In (%d)|r", readyCount))
+        else
+            MQS.qmCbReadyText:SetText("|cFFAAAAAAReady to Turn In (0)|r")
+        end
+    end
+    if cbReadyFilter then
+        cbReadyFilter:SetChecked(MQS.readyToTurnInFilter == true)
     end
     if cbAutoShare and MyQuestLogSettings then
         cbAutoShare:SetChecked(MyQuestLogSettings.autoShare)
@@ -1293,7 +1489,7 @@ local function AdjustQuestScrollBottom()
     if not QuestScrollFrame or not QuestScrollFrame:GetParent() then return end
     if isAdjustingPoints then return end
     isAdjustingPoints = true
-    QuestScrollFrame:SetPoint("BOTTOMRIGHT", QuestScrollFrame:GetParent(), "BOTTOMRIGHT", 0, 56)
+    QuestScrollFrame:SetPoint("BOTTOMRIGHT", QuestScrollFrame:GetParent(), "BOTTOMRIGHT", 0, 78)
     isAdjustingPoints = false
 end
 
@@ -1412,7 +1608,7 @@ local function BuildQuestMapUI()
     
     -- Dedicated bottom control bar for QuestMapFrame
     local bottomBar = CreateFrame("Frame", "MQS_QuestMapBottomBar", QuestMapFrame)
-    bottomBar:SetHeight(52)
+    bottomBar:SetHeight(74)
     bottomBar:SetPoint("BOTTOMLEFT", QuestMapFrame, "BOTTOMLEFT", 4, 3)
     bottomBar:SetPoint("BOTTOMRIGHT", QuestMapFrame, "BOTTOMRIGHT", -4, 3)
     bottomBar:SetFrameStrata("HIGH")
@@ -1428,10 +1624,35 @@ local function BuildQuestMapUI()
     topBorder:SetPoint("TOPRIGHT", bottomBar, "TOPRIGHT", 0, 0)
     topBorder:SetColorTexture(0.45, 0.38, 0.18, 0.95) -- Clean gold separator
     
-    -- Row 1, Left: Share Zone / Share Dungeon Button
+    -- Row 1, Left: Ready to Turn In Filter Checkbox
+    local qmCbReady = CreateFrame("CheckButton", "MQS_QMCbReadyFilter", bottomBar, "UICheckButtonTemplate")
+    qmCbReady:SetSize(20, 20)
+    qmCbReady:SetPoint("TOPLEFT", bottomBar, "TOPLEFT", 6, -4)
+    local cbReadyText = qmCbReady:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    cbReadyText:SetPoint("LEFT", qmCbReady, "RIGHT", 3, 0)
+    cbReadyText:SetText("Ready to Turn In (0)")
+    qmCbReady:SetScript("OnClick", function(self)
+        MQS.readyToTurnInFilter = self:GetChecked() and true or false
+        if QuestLogQuests_Update then
+            pcall(QuestLogQuests_Update)
+        elseif QuestMapFrame_UpdateAll then
+            pcall(QuestMapFrame_UpdateAll)
+        end
+        UpdateBottomButtons()
+    end)
+    qmCbReady:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Ready to Turn In Filter", 1, 0.82, 0)
+        GameTooltip:AddLine("When checked, hides incomplete quests and empty zone headers so only completed quests ready to turn in are shown.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    qmCbReady:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    qmCbReady:SetChecked(MQS.readyToTurnInFilter == true)
+    
+    -- Row 2, Left: Share Zone / Share Dungeon Button
     local qmShareZoneBtn = CreateFrame("Button", "MQS_QMShareZoneBtn", bottomBar, "UIPanelButtonTemplate")
     qmShareZoneBtn:SetSize(116, 22)
-    qmShareZoneBtn:SetPoint("TOPLEFT", bottomBar, "TOPLEFT", 6, -4)
+    qmShareZoneBtn:SetPoint("TOPLEFT", bottomBar, "TOPLEFT", 6, -26)
     qmShareZoneBtn:SetText("Share Zone (0)")
     local font1 = qmShareZoneBtn:GetFontString()
     if font1 then font1:SetFontObject("GameFontHighlightSmall") end
@@ -1465,10 +1686,10 @@ local function BuildQuestMapUI()
     end)
     qmShareZoneBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     
-    -- Row 1, Right: Req Questie Button
+    -- Row 2, Right: Req Questie Button
     local qmReqQuestieBtn = CreateFrame("Button", "MQS_QMReqQuestieBtn", bottomBar, "UIPanelButtonTemplate")
     qmReqQuestieBtn:SetSize(84, 22)
-    qmReqQuestieBtn:SetPoint("TOPRIGHT", bottomBar, "TOPRIGHT", -6, -4)
+    qmReqQuestieBtn:SetPoint("TOPRIGHT", bottomBar, "TOPRIGHT", -6, -26)
     qmReqQuestieBtn:SetText("Req Questie")
     local fontReq = qmReqQuestieBtn:GetFontString()
     if fontReq then fontReq:SetFontObject("GameFontHighlightSmall") end
@@ -1492,7 +1713,7 @@ local function BuildQuestMapUI()
     end)
     qmReqQuestieBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     
-    -- Row 1, Middle: Share All Button (stretches between Share Zone and Req Questie)
+    -- Row 2, Middle: Share All Button (stretches between Share Zone and Req Questie)
     local qmShareAllBtn = CreateFrame("Button", "MQS_QMShareAllBtn", bottomBar, "UIPanelButtonTemplate")
     qmShareAllBtn:SetHeight(22)
     qmShareAllBtn:SetPoint("LEFT", qmShareZoneBtn, "RIGHT", 4, 0)
@@ -1520,30 +1741,50 @@ local function BuildQuestMapUI()
     end)
     qmShareAllBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     
-    -- Row 2, Left: Auto-Share Checkbox
+    -- Row 3, Left: Auto-Share on Zone Checkbox
     local qmCbAuto = CreateFrame("CheckButton", "MQS_QMCbAuto", bottomBar, "UICheckButtonTemplate")
     qmCbAuto:SetSize(20, 20)
-    qmCbAuto:SetPoint("TOPLEFT", bottomBar, "TOPLEFT", 6, -28)
+    qmCbAuto:SetPoint("TOPLEFT", bottomBar, "TOPLEFT", 6, -50)
     local cbText = qmCbAuto:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    cbText:SetPoint("LEFT", qmCbAuto, "RIGHT", 4, 0)
-    cbText:SetText("Auto-share when zoning")
+    cbText:SetPoint("LEFT", qmCbAuto, "RIGHT", 3, 0)
+    cbText:SetText("On Zone")
     qmCbAuto:SetScript("OnClick", function(self)
         MyQuestLogSettings.autoShare = self:GetChecked()
         print("|cFF00FF00[MyQuestLog]|r Auto-share is now: " .. (MyQuestLogSettings.autoShare and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
     end)
     qmCbAuto:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:AddLine("Auto-Share Quests", 1, 0.82, 0)
+        GameTooltip:AddLine("Auto-Share on Zone Change", 1, 0.82, 0)
         GameTooltip:AddLine("Automatically shares matching dungeon or zone quests with group members upon zoning into a new area.", 1, 1, 1, true)
         GameTooltip:Show()
     end)
     qmCbAuto:SetScript("OnLeave", function() GameTooltip:Hide() end)
     qmCbAuto:SetChecked(MyQuestLogSettings.autoShare)
     
-    -- Row 2, Right: Reset Map Position Button
+    -- Row 3, Middle: Auto-Share on Pickup Checkbox
+    local qmCbAutoAccept = CreateFrame("CheckButton", "MQS_QMCbAutoAccept", bottomBar, "UICheckButtonTemplate")
+    qmCbAutoAccept:SetSize(20, 20)
+    qmCbAutoAccept:SetPoint("LEFT", cbText, "RIGHT", 10, 0)
+    local cbAcceptText = qmCbAutoAccept:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    cbAcceptText:SetPoint("LEFT", qmCbAutoAccept, "RIGHT", 3, 0)
+    cbAcceptText:SetText("On Pickup")
+    qmCbAutoAccept:SetScript("OnClick", function(self)
+        MyQuestLogSettings.autoShareOnAccept = self:GetChecked() and true or false
+        print("|cFF00FF00[MyQuestLog]|r Auto-share on quest pickup is now: " .. (MyQuestLogSettings.autoShareOnAccept and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
+    end)
+    qmCbAutoAccept:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Auto-Share on Quest Pickup", 1, 0.82, 0)
+        GameTooltip:AddLine("Automatically shares newly picked up quests with your group if they are shareable.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    qmCbAutoAccept:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    qmCbAutoAccept:SetChecked(MyQuestLogSettings.autoShareOnAccept == true)
+    
+    -- Row 3, Right: Reset Map Position Button
     local qmResetPosBtn = CreateFrame("Button", "MQS_QMResetPosBtn", bottomBar, "UIPanelButtonTemplate")
-    qmResetPosBtn:SetSize(84, 20)
-    qmResetPosBtn:SetPoint("TOPRIGHT", bottomBar, "TOPRIGHT", -6, -28)
+    qmResetPosBtn:SetSize(76, 20)
+    qmResetPosBtn:SetPoint("TOPRIGHT", bottomBar, "TOPRIGHT", -6, -50)
     qmResetPosBtn:SetText("Reset Pos")
     local font3 = qmResetPosBtn:GetFontString()
     if font3 then font3:SetFontObject("GameFontHighlightSmall") end
@@ -1563,12 +1804,12 @@ local function BuildQuestMapUI()
     end)
     qmResetPosBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     
-    -- Ensure QuestScrollFrame bottom terminates above the 52px bottom bar
+    -- Ensure QuestScrollFrame bottom terminates above the 74px bottom bar
     if QuestScrollFrame and not QuestScrollFrame._mqsScrollHooked then
         QuestScrollFrame._mqsScrollHooked = true
         hooksecurefunc(QuestScrollFrame, "SetPoint", function(self, point, relTo, relPoint, x, y)
             if isAdjustingPoints then return end
-            if point == "BOTTOMRIGHT" and (y == nil or y < 56) then
+            if point == "BOTTOMRIGHT" and (y == nil or y < 78) then
                 AdjustQuestScrollBottom()
             end
         end)
@@ -1587,9 +1828,12 @@ local function BuildQuestMapUI()
         end)
     end
     
+    MQS.qmCbReady = qmCbReady
+    MQS.qmCbReadyText = cbReadyText
     MQS.qmShareZoneBtn = qmShareZoneBtn
     MQS.qmReqQuestieBtn = qmReqQuestieBtn
     MQS.qmCbAuto = qmCbAuto
+    MQS.qmCbAutoAccept = qmCbAutoAccept
 end
 
 UpdateQuestMapHeaderShareButtons = function()
@@ -1653,6 +1897,47 @@ UpdateQuestMapHeaderShareButtons = function()
         return nil, nil
     end
     
+    local pools = {
+        QuestScrollFrame.headerFramePool,
+        QuestScrollFrame.campaignHeaderFramePool,
+        QuestScrollFrame.campaignHeaderMinimalFramePool,
+    }
+    
+    -- Apply "Ready to Turn In" filter before attaching Share / X buttons
+    if MQS.readyToTurnInFilter then
+        local _, readyQuestIDs, readyHeaders = GetReadyToTurnInData()
+        if QuestScrollFrame.titleFramePool and QuestScrollFrame.titleFramePool.EnumerateActive then
+            for qFrame in QuestScrollFrame.titleFramePool:EnumerateActive() do
+                if not (qFrame.questID and readyQuestIDs[qFrame.questID]) then
+                    qFrame:Hide()
+                end
+            end
+        end
+        if QuestScrollFrame.objectiveFramePool and QuestScrollFrame.objectiveFramePool.EnumerateActive then
+            for objFrame in QuestScrollFrame.objectiveFramePool:EnumerateActive() do
+                if not (objFrame.questID and readyQuestIDs[objFrame.questID]) then
+                    objFrame:Hide()
+                end
+            end
+        end
+        for _, pool in pairs(pools) do
+            if pool and pool.EnumerateActive then
+                for hdr in pool:EnumerateActive() do
+                    local hdrTitle = ResolveHeaderInfo(hdr)
+                    if hdrTitle then
+                        local key = hdrTitle:gsub("^%s*(.-)%s*$", "%1"):lower()
+                        if not readyHeaders[key] then
+                            hdr:Hide()
+                        end
+                    end
+                end
+            end
+        end
+        if QuestScrollFrame.Contents and QuestScrollFrame.Contents.Layout then
+            pcall(QuestScrollFrame.Contents.Layout, QuestScrollFrame.Contents)
+        end
+    end
+    
     local function AttachToHeader(header)
         if not header or activeHeaderFrames[header] then return end
         local hdrTitle, hdrIndex = ResolveHeaderInfo(header)
@@ -1680,11 +1965,6 @@ UpdateQuestMapHeaderShareButtons = function()
         btn:Show()
     end
     
-    local pools = {
-        QuestScrollFrame.headerFramePool,
-        QuestScrollFrame.campaignHeaderFramePool,
-        QuestScrollFrame.campaignHeaderMinimalFramePool,
-    }
     for _, pool in pairs(pools) do
         if pool and pool.EnumerateActive then
             for hdr in pool:EnumerateActive() do
@@ -1895,6 +2175,9 @@ local function EnhanceQuestLogTitles()
                             local lowerTitle = string.lower(title)
                             isMatch = string.find(lowerTitle, filter, 1, true) ~= nil or tostring(level) == filter
                         end
+                        if MQS.readyToTurnInFilter then
+                            isMatch = isMatch and (isComplete == 1 or isComplete == true)
+                        end
                         
                         local displayTitle = tagStr .. title
                         if isComplete then
@@ -2084,10 +2367,29 @@ local function BuildMQSUI()
     collapseAllBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     
     searchBox = CreateFrame("EditBox", "MQS_InFrameSearchBox", QuestLogFrame, "InputBoxTemplate")
-    searchBox:SetSize(140, 18)
+    searchBox:SetSize(105, 18)
     searchBox:SetPoint("LEFT", collapseAllBtn, "RIGHT", 12, 0)
     searchBox:SetAutoFocus(false)
     searchBox:SetFontObject("GameFontHighlightSmall")
+    
+    cbReadyFilter = CreateFrame("CheckButton", "MQS_InFrameReadyFilterCB", QuestLogFrame, "UICheckButtonTemplate")
+    cbReadyFilter:SetSize(18, 18)
+    cbReadyFilter:SetPoint("LEFT", searchBox, "RIGHT", 4, 0)
+    local cbReadyClassicText = cbReadyFilter:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    cbReadyClassicText:SetPoint("LEFT", cbReadyFilter, "RIGHT", 1, 0)
+    cbReadyClassicText:SetText("Ready")
+    cbReadyFilter:SetScript("OnClick", function(self)
+        MQS.readyToTurnInFilter = self:GetChecked() and true or false
+        if QuestLog_Update then QuestLog_Update() end
+    end)
+    cbReadyFilter:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Ready to Turn In Filter", 1, 0.82, 0)
+        GameTooltip:AddLine("Highlight only completed quests ready to turn in.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    cbReadyFilter:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    cbReadyFilter:SetChecked(MQS.readyToTurnInFilter == true)
     
     local searchPlaceholder = searchBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     searchPlaceholder:SetPoint("LEFT", searchBox, "LEFT", 2, 0)
@@ -2253,10 +2555,10 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
             MQS.currentlySharingQuest = nil
             MQS.waitingForShareResponse = false
             MQS.waitingForCombatEnd = false
-            if MQS.shareTimeoutTimer then
-                MQS.shareTimeoutTimer:Cancel()
-                MQS.shareTimeoutTimer = nil
-            end
+            MQS.activeShareRecipients = nil
+            MQS.receivedAnyFeedback = false
+            MQS.shareRecipientTimerReset = false
+            CancelShareTimers()
         else
             MQS:CleanGroupAcceptedCache()
         end
@@ -2361,14 +2663,62 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         HandleQuestShareFeedback(arg2)
         
     elseif event == "QUEST_ACCEPTED" then
-        local questIndex, questID = arg1, arg2
-        if IsSecret(questIndex) or IsSecret(questID) then return end
-        if questIndex and questIndex > 0 then
+        if IsSecret(arg1) or IsSecret(arg2) then return end
+        
+        local questIndex, questID = nil, nil
+        if type(arg2) == "number" and arg2 > 0 then
+            questIndex = arg1
+            questID = arg2
+        elseif type(arg1) == "number" and arg1 > 0 then
+            questID = arg1
+            if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+                local fetched = C_QuestLog.GetLogIndexForQuestID(questID)
+                if type(fetched) == "number" and fetched > 0 then
+                    questIndex = fetched
+                end
+            end
+        end
+        
+        if questIndex and type(questIndex) == "number" and questIndex > 0 then
             local title, _, qID, _, _, level = GetQuestInfo(questIndex)
             if title and not IsSecret(title) then
                 local colorHex = GetDifficultyColorHex(level)
                 print(string.format("|cFF00FF00[MyQuestLog]|r Quest Accepted: %s[%s] %s|r", colorHex, tostring(level or "?"), title))
             end
+        end
+        
+        if MyQuestLogSettings and MyQuestLogSettings.autoShareOnAccept and IsInGroup() and (questID or questIndex) then
+            C_Timer.After(0.5, function()
+                if not MyQuestLogSettings or not MyQuestLogSettings.autoShareOnAccept or not IsInGroup() then return end
+                if not IsAnyGroupMemberNearby() then return end
+                
+                local idx = questIndex
+                if questID and type(questID) == "number" and questID > 0 and C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+                    local fetched = C_QuestLog.GetLogIndexForQuestID(questID)
+                    if type(fetched) == "number" and fetched > 0 then
+                        idx = fetched
+                    end
+                end
+                if not idx or type(idx) ~= "number" or idx <= 0 then return end
+                
+                local title, isHeader, qID, _, isComplete, level = GetQuestInfo(idx)
+                if not title or isHeader or IsSecret(title) or type(title) ~= "string" or title == "" then return end
+                
+                local effectiveID = qID or questID
+                if not IsQuestShareable(idx, effectiveID) then return end
+                if MQS.groupShared[title] or HasEveryoneAccepted(title) then return end
+                
+                ShareQuests({
+                    {
+                        index = idx,
+                        questID = effectiveID,
+                        title = title,
+                        level = level,
+                        isComplete = isComplete,
+                        isShareable = true,
+                    },
+                }, title)
+            end)
         end
     end
 end)
@@ -2408,6 +2758,23 @@ SlashCmdList["MYQUESTLOG"] = function(msg)
         if MQS.qmCbAuto then
             MQS.qmCbAuto:SetChecked(MyQuestLogSettings.autoShare)
         end
+    elseif cmd == "pickup" or cmd == "autoaccept" then
+        MyQuestLogSettings.autoShareOnAccept = not MyQuestLogSettings.autoShareOnAccept
+        print("|cFF00FF00[MyQuestLog]|r Auto-share on quest pickup is now: " .. (MyQuestLogSettings.autoShareOnAccept and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
+        if MQS.qmCbAutoAccept then
+            MQS.qmCbAutoAccept:SetChecked(MyQuestLogSettings.autoShareOnAccept == true)
+        end
+    elseif cmd == "ready" or cmd == "turnin" then
+        MQS.readyToTurnInFilter = not MQS.readyToTurnInFilter
+        print("|cFF00FF00[MyQuestLog]|r Ready to Turn In filter is now: " .. (MQS.readyToTurnInFilter and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
+        if QuestLogQuests_Update then
+            pcall(QuestLogQuests_Update)
+        elseif QuestMapFrame_UpdateAll then
+            pcall(QuestMapFrame_UpdateAll)
+        elseif QuestLog_Update then
+            QuestLog_Update()
+        end
+        UpdateBottomButtons()
     elseif cmd == "levels" then
         MyQuestLogSettings.showLevels = not MyQuestLogSettings.showLevels
         print("|cFF00FF00[MyQuestLog]|r Quest level tags are now: " .. (MyQuestLogSettings.showLevels and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
@@ -2424,17 +2791,23 @@ SlashCmdList["MYQUESTLOG"] = function(msg)
     elseif cmd == "status" then
         local zone = GetRealZoneText() or "Unknown"
         local matching = GetCurrentZoneQuests()
+        local readyCount = GetReadyToTurnInData()
         print("|cFFFFD100[MyQuestLog Status]|r")
         print("  Current Zone: |cFFFFFFFF" .. zone .. "|r")
         print("  Matching Quests: |cFFFFFFFF" .. #matching .. "|r")
-        print("  Auto-Share: " .. (MyQuestLogSettings.autoShare and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
+        print("  Ready to Turn In: |cFFFFFFFF" .. readyCount .. "|r")
+        print("  Ready to Turn In Filter: " .. (MQS.readyToTurnInFilter and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
+        print("  Auto-Share on Zone: " .. (MyQuestLogSettings.autoShare and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
+        print("  Auto-Share on Pickup: " .. (MyQuestLogSettings.autoShareOnAccept and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
         print("  Smart-Share: " .. (MyQuestLogSettings.smartShare and "|cFF00FF00Enabled|r" or "|cFFFF0000Disabled|r"))
         print("  In Group: " .. (IsInGroup() and "|cFF00FF00Yes|r" or "|cFFFF0000No|r"))
     else
         print("|cFFFFD100[MyQuestLog Commands]|r |cFFAAAAAA(aliases: /myquestlog, /mqs)|r")
         print("  |cFFFFFFFF/mql share|r - Share current zone/dungeon quests with group")
         print("  |cFFFFFFFF/mql all|r - Share all shareable quests in log")
+        print("  |cFFFFFFFF/mql ready|r - Toggle Ready to Turn In quest filter")
         print("  |cFFFFFFFF/mql auto|r - Toggle automatic sharing on zone change")
+        print("  |cFFFFFFFF/mql pickup|r - Toggle automatic sharing when picking up a new quest")
         print("  |cFFFFFFFF/mql resetmap|r - Reset quest/map window position to center")
         print("  |cFFFFFFFF/mql levels|r - Toggle quest levels & difficulty tags")
         print("  |cFFFFFFFF/mql questie|r - Request quest shares from Questie users")
